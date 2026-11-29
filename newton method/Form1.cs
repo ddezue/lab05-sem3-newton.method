@@ -1,7 +1,7 @@
 using System;
+using System.Diagnostics.CodeAnalysis;
 using System.Drawing;
 using System.Globalization;
-using System.Linq;
 using System.Windows.Forms;
 using ScottPlot.WinForms;
 
@@ -9,8 +9,6 @@ namespace NewtonMethod
 {
   public partial class Form1 : Form
   {
-    private void InitializeComponent() { }
-
     private TextBox _textBoxA;
     private TextBox _textBoxB;
     private TextBox _textBoxE;
@@ -35,27 +33,25 @@ namespace NewtonMethod
     private Label _valueStep;
 
     private TableLayoutPanel _resultTable;
-    private GroupBox _groupParams;
-    private GroupBox _groupResult;
-
-    private MenuStrip _menuStrip;
 
     // Кнопки шагов
     private Button _btnPrevStep;
     private Button _btnNextStep;
     private Button _btnFinalStep;
 
-    private Label _helpIcon;
     private ToolTip _formulaToolTip;
 
-    private System.Windows.Forms.Timer _autoCalcTimer;
+    private readonly System.Windows.Forms.Timer _autoCalcTimer;
 
     private double _leftBound;
     private double _rightBound;
     private double _precision;
 
-    private FunctionParser _parser;
-    private NewtonResult _solverResult;
+    private NewtonResult? _solverResult;
+    private bool _hasPlot;
+    private double _yCenter;
+    private double _yHalfRange;
+    private readonly List<ScottPlot.IPlottable> _stepPlottables = new();
 
     private int _currentStepIndex = 0;
 
@@ -81,10 +77,27 @@ namespace NewtonMethod
 
     private OptimizationMode CurrentMode => _radioMax.Checked ? OptimizationMode.Maximum : OptimizationMode.Minimum;
 
+    protected override void Dispose(bool disposing)
+    {
+      if (disposing)
+      {
+        _autoCalcTimer.Dispose();
+        _formulaToolTip.Dispose();
+      }
+
+      base.Dispose(disposing);
+    }
+
     // ============================================================
     // ИНТЕРФЕЙС
     // ============================================================
 
+    [MemberNotNull(nameof(_textBoxA), nameof(_textBoxB), nameof(_textBoxE), nameof(_textBoxFormula),
+                   nameof(_radioMin), nameof(_radioMax), nameof(_formsPlot), nameof(_yZoomTrackBar),
+                   nameof(_labelResult), nameof(_labelWarning), nameof(_resultTable),
+                   nameof(_labelRootName), nameof(_valueRoot), nameof(_labelFunctionName), nameof(_valueFunction),
+                   nameof(_labelPrecisionName), nameof(_valuePrecision), nameof(_labelStepName), nameof(_valueStep),
+                   nameof(_btnPrevStep), nameof(_btnNextStep), nameof(_btnFinalStep), nameof(_formulaToolTip))]
     private void BuildUserInterface()
     {
       Text = "Метод Ньютона";
@@ -96,15 +109,15 @@ namespace NewtonMethod
       BackColor = Color.FromArgb(245, 245, 245);
 
       // МЕНЮ
-      _menuStrip = new MenuStrip();
+      var menuStrip = new MenuStrip();
       var calculateItem = new ToolStripMenuItem("Рассчитать");
       var clearItem = new ToolStripMenuItem("Очистить");
       calculateItem.Click += (s, e) => Calculate();
       clearItem.Click += (s, e) => ClearAll();
-      _menuStrip.Items.Add(calculateItem);
-      _menuStrip.Items.Add(clearItem);
-      MainMenuStrip = _menuStrip;
-      Controls.Add(_menuStrip);
+      menuStrip.Items.Add(calculateItem);
+      menuStrip.Items.Add(clearItem);
+      MainMenuStrip = menuStrip;
+      Controls.Add(menuStrip);
 
       // ОБЩИЙ LAYOUT
       var rootLayout = new TableLayoutPanel
@@ -130,7 +143,7 @@ namespace NewtonMethod
       leftContainer.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
       // --- ГРУППА: ПАРАМЕТРЫ ---
-      _groupParams = new GroupBox
+      var groupParams = new GroupBox
       {
         Text = " Параметры ",
         Dock = DockStyle.Fill,
@@ -172,7 +185,7 @@ namespace NewtonMethod
       _textBoxFormula.Text = "x^2 + 2*x - 6";
       formulaPanel.Controls.Add(_textBoxFormula, 0, 0);
 
-      _helpIcon = new Label
+      var helpIcon = new Label
       {
         Text = "?",
         Dock = DockStyle.Fill,
@@ -183,7 +196,7 @@ namespace NewtonMethod
         Cursor = Cursors.Help,
         Margin = new Padding(4, 6, 0, 6)
       };
-      formulaPanel.Controls.Add(_helpIcon, 1, 0);
+      formulaPanel.Controls.Add(helpIcon, 1, 0);
       paramsLayout.Controls.Add(formulaPanel, 1, 3);
 
       paramsLayout.Controls.Add(MakeLabel("Режим:"), 0, 4);
@@ -194,11 +207,11 @@ namespace NewtonMethod
       modePanel.Controls.Add(_radioMax);
       paramsLayout.Controls.Add(modePanel, 1, 4);
 
-      _groupParams.Controls.Add(paramsLayout);
-      leftContainer.Controls.Add(_groupParams, 0, 0);
+      groupParams.Controls.Add(paramsLayout);
+      leftContainer.Controls.Add(groupParams, 0, 0);
 
       // --- ГРУППА: РЕЗУЛЬТАТ ---
-      _groupResult = new GroupBox
+      var groupResult = new GroupBox
       {
         Text = " Результат ",
         Dock = DockStyle.Fill,
@@ -241,8 +254,8 @@ namespace NewtonMethod
       resLayout.Controls.Add(_resultTable, 0, 1);
       resLayout.Controls.Add(_labelWarning, 0, 2);
 
-      _groupResult.Controls.Add(resLayout);
-      leftContainer.Controls.Add(_groupResult, 0, 1);
+      groupResult.Controls.Add(resLayout);
+      leftContainer.Controls.Add(groupResult, 0, 1);
 
       rootLayout.Controls.Add(leftContainer, 0, 0);
 
@@ -281,7 +294,7 @@ namespace NewtonMethod
       zoomPanel.Controls.Add(new Label { Text = "Масштаб Y:", AutoSize = true, Margin = new Padding(0, 8, 10, 0), ForeColor = Color.DimGray });
 
       _yZoomTrackBar = new TrackBar { Minimum = 10, Maximum = 300, Value = 100, TickFrequency = 20, Width = 180, AutoSize = false, Height = 30 };
-      _yZoomTrackBar.Scroll += (s, e) => UpdatePlot(false);
+      _yZoomTrackBar.Scroll += (s, e) => UpdateYZoom();
       zoomPanel.Controls.Add(_yZoomTrackBar);
 
       var lblZoom = new Label { Text = "1.0x", AutoSize = true, Margin = new Padding(10, 8, 0, 0), ForeColor = Color.DimGray };
@@ -294,9 +307,11 @@ namespace NewtonMethod
       rootLayout.Controls.Add(plotContainer, 1, 0);
 
       _formulaToolTip = new ToolTip { AutoPopDelay = 60000, InitialDelay = 150, ToolTipTitle = "Справка" };
-      _formulaToolTip.SetToolTip(_helpIcon, "Поддерживается: + - * / ^ ( )\nsin, cos, tan, exp, ln, log, sqrt, abs\npi, e\n\nДесятичный разделитель - точка или запятая.");
+      _formulaToolTip.SetToolTip(helpIcon, "Поддерживается: + - * / ^ ( )\nsin, cos, tan, exp, ln, log, sqrt, abs\npi, e\n\nДесятичный разделитель - точка или запятая.");
     }
 
+    [MemberNotNull(nameof(_labelRootName), nameof(_valueRoot), nameof(_labelFunctionName), nameof(_valueFunction),
+                   nameof(_labelPrecisionName), nameof(_valuePrecision), nameof(_labelStepName), nameof(_valueStep))]
     private TableLayoutPanel CreateResultTable()
     {
       var table = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 4 };
@@ -351,11 +366,8 @@ namespace NewtonMethod
 
     private void Calculate()
     {
-      _textBoxA.BackColor = SystemColors.Window;
-      _textBoxB.BackColor = SystemColors.Window;
-      _textBoxE.BackColor = SystemColors.Window;
-      _textBoxFormula.BackColor = SystemColors.Window;
-
+      _autoCalcTimer.Stop();
+      ResetInputColors();
       if (!TryParseDouble(_textBoxA.Text, out _leftBound)) { _textBoxA.BackColor = Color.MistyRose; ShowError("некорректное a"); return; }
       if (!TryParseDouble(_textBoxB.Text, out _rightBound)) { _textBoxB.BackColor = Color.MistyRose; ShowError("некорректное b"); return; }
       if (!TryParseDouble(_textBoxE.Text, out _precision)) { _textBoxE.BackColor = Color.MistyRose; ShowError("некорректное e"); return; }
@@ -363,15 +375,27 @@ namespace NewtonMethod
       if (_leftBound >= _rightBound) { ShowError("должно выполняться a < b"); return; }
       if (_precision <= 0) { _textBoxE.BackColor = Color.MistyRose; ShowError("e должно быть > 0"); return; }
 
-      try { _parser = new FunctionParser(_textBoxFormula.Text); }
-      catch (Exception ex) { _textBoxFormula.BackColor = Color.MistyRose; ShowError("ошибка в формуле: " + ex.Message); return; }
+      double span = _rightBound - _leftBound;
+      double margin = span * 0.1;
+      double xMin = _leftBound - margin;
+      double xMax = _rightBound + margin;
+      if (!double.IsFinite(xMax - xMin) || !double.IsFinite(1e6 / (xMax - xMin)))
+      {
+        ShowError("интервал слишком широкий или слишком узкий для построения графика");
+        return;
+      }
 
-      _solverResult = NewtonSolver.Solve(_parser.Evaluate, _leftBound, _rightBound, _precision, CurrentMode);
+      FunctionParser parser;
+      try { parser = new FunctionParser(_textBoxFormula.Text); }
+      catch (FormatException ex) { _textBoxFormula.BackColor = Color.MistyRose; ShowError("ошибка в формуле: " + ex.Message); return; }
+      catch (ArgumentException ex) { _textBoxFormula.BackColor = Color.MistyRose; ShowError("ошибка в формуле: " + ex.Message); return; }
 
+      _solverResult = NewtonSolver.Solve(parser.Evaluate, _leftBound, _rightBound, _precision, CurrentMode,
+                                         parser.IsContinuousBetween);
       _currentStepIndex = 0;
       UpdateNavigationButtons();
       ShowResult();
-      UpdatePlot(true);
+      DrawFunction(parser, xMin, xMax);
     }
 
     private void ChangeStep(int delta)
@@ -382,7 +406,8 @@ namespace NewtonMethod
 
       UpdateNavigationButtons();
       ShowResult();
-      UpdatePlot(false);
+      UpdatePlotSteps();
+      _formsPlot.Refresh();
     }
 
     private void GoToFinalStep()
@@ -393,7 +418,8 @@ namespace NewtonMethod
 
       UpdateNavigationButtons();
       ShowResult();
-      UpdatePlot(false);
+      UpdatePlotSteps();
+      _formsPlot.Refresh();
     }
 
     private void UpdateNavigationButtons()
@@ -413,7 +439,12 @@ namespace NewtonMethod
 
     private void ShowResult()
     {
-      if (!_solverResult.Success) { ShowError(_solverResult.Error); return; }
+      if (_solverResult == null) return;
+      if (!_solverResult.Success)
+      {
+        ShowErrorMessage(_solverResult.Error);
+        return;
+      }
 
       _labelResult.Text = "Успешно найдено";
       _labelResult.ForeColor = Color.FromArgb(0, 120, 215);
@@ -442,13 +473,16 @@ namespace NewtonMethod
 
     private void ShowError(string msg)
     {
+      ShowErrorMessage(msg);
+      ResetCalculation();
+    }
+
+    private void ShowErrorMessage(string msg)
+    {
       _labelResult.Text = "Ошибка: " + msg;
       _labelResult.ForeColor = Color.FromArgb(220, 50, 50);
       _resultTable.Visible = false;
       _labelWarning.Text = "";
-      _solverResult = null;
-      UpdateNavigationButtons();
-      UpdatePlot(false);
     }
 
     private void ClearResult()
@@ -457,20 +491,43 @@ namespace NewtonMethod
       _labelResult.ForeColor = Color.Gray;
       _resultTable.Visible = false;
       _labelWarning.Text = "";
+      ResetInputColors();
+      ResetCalculation();
+    }
+
+    private void ResetCalculation()
+    {
       _solverResult = null;
       _currentStepIndex = 0;
       UpdateNavigationButtons();
-      UpdatePlot(false);
+      _hasPlot = false;
+      _stepPlottables.Clear();
+      _formsPlot.Plot.Clear();
+      _formsPlot.Plot.Title("График не построен");
+      _formsPlot.Plot.Axes.AutoScale();
+      _formsPlot.Refresh();
+    }
+
+    private void ResetInputColors()
+    {
+      _textBoxA.BackColor = SystemColors.Window;
+      _textBoxB.BackColor = SystemColors.Window;
+      _textBoxE.BackColor = SystemColors.Window;
+      _textBoxFormula.BackColor = SystemColors.Window;
     }
 
     private void ClearAll()
     {
       _textBoxA.Text = ""; _textBoxB.Text = ""; _textBoxE.Text = "0,0001"; _textBoxFormula.Text = "";
+      _autoCalcTimer.Stop();
       ClearResult();
     }
 
     private static string FormatByPrecision(double val, double eps)
     {
+      if (eps < 1e-15 || Math.Abs(val) >= 1e16)
+        return val.ToString("G", CultureInfo.InvariantCulture);
+
       int dec = 0;
       double tmp = Math.Abs(eps);
       while (tmp < 1.0 && dec < 15) { tmp *= 10.0; dec++; }
@@ -484,99 +541,117 @@ namespace NewtonMethod
     private static bool TryParseDouble(string text, out double value)
     {
       text = (text ?? "").Trim().Replace(',', '.');
-      return double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value);
+      return double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value) && double.IsFinite(value);
     }
 
     // ============================================================
     // ГРАФИК
     // ============================================================
 
-    private void UpdatePlot(bool recalcBaseLimits = true)
+    private void DrawFunction(FunctionParser parser, double xMin, double xMax)
     {
       _formsPlot.Plot.Clear();
+      _stepPlottables.Clear();
 
-      if (_parser == null || string.IsNullOrWhiteSpace(_textBoxFormula.Text))
+      const int samples = 600;
+      var xs = new SortedSet<double> { xMin, _leftBound, _rightBound, xMax };
+      if (xMin < 0 && xMax > 0) xs.Add(0);
+      for (int i = 1; i < samples - 1; i++)
+        xs.Add(xMin + (xMax - xMin) * (i / (double)(samples - 1)));
+
+      var segment = new List<ScottPlot.Coordinates>();
+      var ys = new List<double>();
+      foreach (double x in xs)
       {
-        _formsPlot.Plot.Title("График не построен");
-        _formsPlot.Refresh();
-        return;
-      }
-
-      double margin = (_rightBound - _leftBound) * 0.1;
-      double xMin = _leftBound - margin;
-      double xMax = _rightBound + margin;
-
-      int samples = 600;
-      double[] xs = new double[samples];
-      double[] ys = new double[samples];
-
-      for (int i = 0; i < samples; i++)
-      {
-        double x = xMin + (xMax - xMin) * i / (samples - 1);
-        xs[i] = x;
-        try
+        if (!NewtonSolver.TryEvaluate(parser.Evaluate, x, out double y))
         {
-          double y = _parser.Evaluate(x);
-          ys[i] = (double.IsNaN(y) || double.IsInfinity(y) || Math.Abs(y) > 1e5) ? double.NaN : y;
+          DrawSegment(segment);
+          continue;
         }
-        catch { ys[i] = double.NaN; }
-      }
 
-      var scatter = _formsPlot.Plot.Add.Scatter(xs, ys);
-      scatter.Color = ScottPlot.Color.FromSDColor(Color.FromArgb(0, 120, 215));
-      scatter.LineWidth = 2;
-      scatter.MarkerSize = 0;
+        if (segment.Count > 0 && !parser.IsContinuousBetween(segment[^1].X, x))
+          DrawSegment(segment);
+
+        segment.Add(new ScottPlot.Coordinates(x, y));
+        ys.Add(y);
+      }
+      DrawSegment(segment);
 
       var l1 = _formsPlot.Plot.Add.VerticalLine(_leftBound); l1.Color = ScottPlot.Color.FromSDColor(Color.Orange).WithAlpha(0.5); l1.LinePattern = ScottPlot.LinePattern.Dashed;
       var l2 = _formsPlot.Plot.Add.VerticalLine(_rightBound); l2.Color = ScottPlot.Color.FromSDColor(Color.Orange).WithAlpha(0.5); l2.LinePattern = ScottPlot.LinePattern.Dashed;
-
-      // ОТРИСОВКА ПОШАГОВОГО МАРШРУТА
-      if (_solverResult != null && _solverResult.Success && _solverResult.Steps.Count > 0)
-      {
-        for (int i = 0; i <= _currentStepIndex; i++)
-        {
-          var step = _solverResult.Steps[i];
-
-          var marker = _formsPlot.Plot.Add.Marker(step.X, step.Y);
-          marker.Color = (i == _currentStepIndex) ? ScottPlot.Color.FromSDColor(Color.Red) : ScottPlot.Color.FromSDColor(Color.Gray);
-          marker.Size = (i == _currentStepIndex) ? 12 : 7;
-
-          if (i > 0)
-          {
-            var prev = _solverResult.Steps[i - 1];
-            _formsPlot.Plot.Add.Line(prev.X, prev.Y, step.X, step.Y).Color = ScottPlot.Color.FromSDColor(Color.DarkOrange);
-          }
-        }
-      }
+      UpdatePlotSteps();
 
       string modeStr = CurrentMode == OptimizationMode.Minimum ? "поиск min" : "поиск max";
       _formsPlot.Plot.Title($"f(x) = {_textBoxFormula.Text}   ({modeStr})");
       _formsPlot.Plot.Axes.SetLimitsX(xMin, xMax);
 
-      double zoomFactor = _yZoomTrackBar.Value / 100.0;
+      SetBaseYLimits(ys);
+      _hasPlot = true;
+      UpdateYZoom();
+    }
 
-      if (_solverResult != null && _solverResult.Success && Math.Abs(_solverResult.Value) < 1e5)
+    private void DrawSegment(List<ScottPlot.Coordinates> points)
+    {
+      if (points.Count == 0) return;
+      var scatter = _formsPlot.Plot.Add.Scatter(points.ToArray());
+      scatter.Color = ScottPlot.Color.FromSDColor(Color.FromArgb(0, 120, 215));
+      scatter.LineWidth = 2;
+      scatter.MarkerSize = points.Count == 1 ? 4 : 0;
+      points.Clear();
+    }
+
+    private void UpdatePlotSteps()
+    {
+      foreach (var plottable in _stepPlottables)
+        _formsPlot.Plot.Remove(plottable);
+      _stepPlottables.Clear();
+
+      if (_solverResult == null || !_solverResult.Success || _solverResult.Steps.Count == 0) return;
+      for (int i = 0; i <= _currentStepIndex; i++)
       {
-        double center = _solverResult.Value;
-        double halfRange = Math.Max(Math.Abs(center) * 0.5, 5.0);
-        halfRange /= zoomFactor;
-        _formsPlot.Plot.Axes.SetLimitsY(center - halfRange, center + halfRange);
-      }
-      else
-      {
-        var validYs = ys.Where(y => !double.IsNaN(y)).ToArray();
-        if (validYs.Length > 0)
+        var step = _solverResult.Steps[i];
+
+        var marker = _formsPlot.Plot.Add.Marker(step.X, step.Y);
+        marker.Color = (i == _currentStepIndex) ? ScottPlot.Color.FromSDColor(Color.Red) : ScottPlot.Color.FromSDColor(Color.Gray);
+        marker.Size = (i == _currentStepIndex) ? 12 : 7;
+        _stepPlottables.Add(marker);
+
+        if (i > 0)
         {
-          Array.Sort(validYs);
-          double low = validYs[(int)(validYs.Length * 0.02)];
-          double high = validYs[(int)(validYs.Length * 0.98)];
-          if (Math.Abs(high - low) < 1e-9) { low -= 1; high += 1; }
-          double center = (low + high) / 2;
-          double halfRange = (high - low) * 0.6 / zoomFactor;
-          _formsPlot.Plot.Axes.SetLimitsY(center - halfRange, center + halfRange);
+          var prev = _solverResult.Steps[i - 1];
+          var line = _formsPlot.Plot.Add.Line(prev.X, prev.Y, step.X, step.Y);
+          line.Color = ScottPlot.Color.FromSDColor(Color.DarkOrange);
+          _stepPlottables.Add(line);
         }
       }
+    }
 
+    private void SetBaseYLimits(List<double> ys)
+    {
+      ys.Sort();
+      double low = ys.Count == 0 ? -5 : ys[(int)(ys.Count * 0.02)];
+      double high = ys.Count == 0 ? 5 : ys[(int)(ys.Count * 0.98)];
+      if (_solverResult is { Success: true } result)
+      {
+        low = Math.Min(low, result.Value);
+        high = Math.Max(high, result.Value);
+      }
+
+      _yCenter = low * 0.5 + high * 0.5;
+      double minimumHalfRange = Math.Max(Math.Abs(_yCenter) * 1e-14, 1e-300);
+      _yHalfRange = low == high ? Math.Max(1, Math.Abs(_yCenter) * 0.05) :
+                    Math.Max((high * 0.5 - low * 0.5) * 1.2, minimumHalfRange);
+    }
+
+    private void UpdateYZoom()
+    {
+      if (!_hasPlot) return;
+
+      double zoomFactor = _yZoomTrackBar.Value / 100.0;
+      double halfRange = Math.Min(_yHalfRange / zoomFactor, double.MaxValue / 4);
+      double yMin = Math.Max(_yCenter - halfRange, -double.MaxValue);
+      double yMax = Math.Min(_yCenter + halfRange, double.MaxValue);
+      if (yMin < yMax) _formsPlot.Plot.Axes.SetLimitsY(yMin, yMax);
       _formsPlot.Refresh();
     }
   }

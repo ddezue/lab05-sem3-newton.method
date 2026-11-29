@@ -5,58 +5,79 @@ namespace NewtonMethod
 {
   public class FunctionParser
   {
-    private abstract class Node
+    private abstract record Node
     {
+      public int Depth { get; }
+
+      protected Node(int depth = 1)
+      {
+        if (depth > MaxDepth) throw new FormatException("Формула слишком сложная");
+        Depth = depth;
+      }
+
       public abstract double Eval(double x);
+      protected abstract ValueRange? GetRange(ValueRange x);
+
+      public ValueRange? Range(ValueRange x)
+      {
+        var range = GetRange(x);
+        return range is { IsFinite: true } ? range : null;
+      }
     }
 
-    private sealed class ConstNode : Node
+    private sealed record ConstNode : Node
     {
       private readonly double _value;
       public ConstNode(double value) { _value = value; }
       public override double Eval(double x) { return _value; }
+      protected override ValueRange? GetRange(ValueRange x) => new ValueRange(_value, _value);
     }
 
-    private sealed class VarNode : Node
+    private sealed record VarNode : Node
     {
       public override double Eval(double x) { return x; }
+      protected override ValueRange? GetRange(ValueRange x) => x;
     }
 
-    private sealed class UnaryNode : Node
+    private sealed record UnaryNode : Node
     {
-      private readonly bool _isNegation;
       private readonly Node _operand;
 
-      public UnaryNode(bool isNegation, Node operand)
+      public UnaryNode(Node operand) : base(operand.Depth + 1)
       {
-        _isNegation = isNegation;
         _operand = operand;
       }
 
-      public override double Eval(double x)
+      public override double Eval(double x) => -_operand.Eval(x);
+
+      protected override ValueRange? GetRange(ValueRange x)
       {
-        double value = _operand.Eval(x);
-        return _isNegation ? -value : value;
+        return _operand.Range(x) is { } range ? new ValueRange(-range.Max, -range.Min) : null;
       }
     }
 
-    private sealed class BinaryNode : Node
+    private sealed record BinaryNode : Node
     {
       private readonly char _operator;
       private readonly Node _leftNode;
       private readonly Node _rightNode;
+      private readonly bool _sameOperand;
 
       public BinaryNode(char op, Node leftNode, Node rightNode)
+          : base(Math.Max(leftNode.Depth, rightNode.Depth) + 1)
       {
         _operator = op;
         _leftNode = leftNode;
         _rightNode = rightNode;
+        _sameOperand = (op == '*' || op == '-') && leftNode.Equals(rightNode);
       }
 
       public override double Eval(double x)
       {
         double leftValue = _leftNode.Eval(x);
         double rightValue = _rightNode.Eval(x);
+        EnsureFinite(leftValue);
+        EnsureFinite(rightValue);
 
         switch (_operator)
         {
@@ -72,14 +93,30 @@ namespace NewtonMethod
             throw new InvalidOperationException("Неизвестный оператор " + _operator);
         }
       }
+
+      protected override ValueRange? GetRange(ValueRange x)
+      {
+        if (_leftNode.Range(x) is not { } left || _rightNode.Range(x) is not { } right)
+          return null;
+
+        return _operator switch
+        {
+          '+' => new ValueRange(left.Min + right.Min, left.Max + right.Max),
+          '-' => _sameOperand ? new ValueRange(0, 0) : new ValueRange(left.Min - right.Max, left.Max - right.Min),
+          '*' => _sameOperand ? left.Power(new ValueRange(2, 2)) : left.Apply(right, (a, b) => a * b),
+          '/' => right.ContainsZero ? null : left.Apply(right, (a, b) => a / b),
+          '^' => left.Power(right),
+          _ => throw new InvalidOperationException("Неизвестный оператор " + _operator)
+        };
+      }
     }
 
-    private sealed class FuncNode : Node
+    private sealed record FuncNode : Node
     {
       private readonly string _functionName;
       private readonly Node _argument;
 
-      public FuncNode(string functionName, Node argument)
+      public FuncNode(string functionName, Node argument) : base(argument.Depth + 1)
       {
         _functionName = functionName;
         _argument = argument;
@@ -88,12 +125,16 @@ namespace NewtonMethod
       public override double Eval(double x)
       {
         double value = _argument.Eval(x);
+        EnsureFinite(value);
 
         switch (_functionName)
         {
-          case "sin": return Math.Sin(value);
-          case "cos": return Math.Cos(value);
-          case "tan": return Math.Tan(value);
+          case "sin": return Sin(value);
+          case "cos": return Cos(value);
+          case "tan":
+            if (Cos(value) == 0)
+              throw new ArithmeticException("Тангенс не определён в этой точке");
+            return Math.Tan(value);
           case "exp": return Math.Exp(value);
           case "ln":
             if (value <= 0)
@@ -112,11 +153,50 @@ namespace NewtonMethod
             throw new FormatException("Неизвестная функция " + _functionName);
         }
       }
+
+      protected override ValueRange? GetRange(ValueRange x)
+      {
+        if (_argument.Range(x) is not { } arg) return null;
+
+        return _functionName switch
+        {
+          "sin" => arg.Periodic(Math.PI / 2, Sin),
+          "cos" => arg.Periodic(0, Cos),
+          "tan" => TanRange(arg),
+          "exp" => arg.Apply(Math.Exp),
+          "ln" => arg.Min > 0 ? arg.Apply(Math.Log) : null,
+          "log" => arg.Min > 0 ? arg.Apply(Math.Log10) : null,
+          "sqrt" => arg.Min >= 0 ? arg.Apply(Math.Sqrt) : null,
+          "abs" => arg.ContainsZero ? new ValueRange(0, Math.Max(-arg.Min, arg.Max)) : arg.Apply(Math.Abs),
+          _ => throw new InvalidOperationException("Неизвестная функция " + _functionName)
+        };
+      }
+
+      private static ValueRange? TanRange(ValueRange arg)
+      {
+        bool hasPole = arg.Min == arg.Max ? Cos(arg.Min) == 0 : arg.ContainsPhase(Math.PI / 2, Math.PI);
+        return hasPole ? null : arg.Apply(Math.Tan);
+      }
+
+      // sin(pi) и cos(pi/2) в double дают остаток округления.
+      private static double Sin(double value)
+      {
+        double sine = Math.Sin(value);
+        return Math.Abs(sine) < 1e-14 && ValueRange.IsAtPhase(value, 0, Math.PI) ? 0 : sine;
+      }
+
+      private static double Cos(double value)
+      {
+        double cosine = Math.Cos(value);
+        return Math.Abs(cosine) < 1e-14 && ValueRange.IsAtPhase(value, Math.PI / 2, Math.PI) ? 0 : cosine;
+      }
     }
 
+    private const int MaxDepth = 256;
     private readonly Node _rootNode;
     private readonly string _expression;
     private int _position;
+    private int _parseDepth;
 
     public FunctionParser(string expression)
     {
@@ -124,12 +204,11 @@ namespace NewtonMethod
         throw new ArgumentException("Формула пустая");
 
       // В формулах допускаются и точка, и запятая как десятичный разделитель.
-      _expression = expression.Replace(" ", "")
-                              .Replace(',', '.')
-                              .ToLowerInvariant();
+      _expression = expression.Replace(',', '.').ToLowerInvariant();
 
       _position = 0;
       _rootNode = ParseExpression();
+      SkipWhitespace();
 
       if (_position < _expression.Length)
         throw new FormatException(
@@ -139,15 +218,45 @@ namespace NewtonMethod
 
     public double Evaluate(double x)
     {
+      EnsureFinite(x);
       double value = _rootNode.Eval(x);
-      if (double.IsNaN(value) || double.IsInfinity(value))
-        throw new ArithmeticException("Результат вычисления не является конечным числом");
+      EnsureFinite(value);
       return value;
+    }
+
+    private static void EnsureFinite(double value)
+    {
+      if (!double.IsFinite(value))
+        throw new ArithmeticException("Результат вычисления не является конечным числом");
+    }
+
+    internal bool IsContinuousBetween(double a, double b)
+    {
+      return IsContinuousBetween(a, b, 8);
+    }
+
+    private bool IsContinuousBetween(double a, double b, int subdivisions)
+    {
+      if (_rootNode.Range(new ValueRange(a, b)).HasValue) return true;
+
+      // При делении и тангенсе разрыв может находиться между конечными отсчётами.
+      // Уточняем интервал, если оценка диапазона оказалась слишком широкой.
+      double midpoint = a + (b - a) * 0.5;
+      return subdivisions > 0 && midpoint > a && midpoint < b &&
+             IsContinuousBetween(a, midpoint, subdivisions - 1) &&
+             IsContinuousBetween(midpoint, b, subdivisions - 1);
+    }
+
+    private void SkipWhitespace()
+    {
+      while (_position < _expression.Length && char.IsWhiteSpace(_expression[_position]))
+        ++_position;
     }
 
     private Node ParseExpression()
     {
       Node leftNode = ParseTerm();
+      SkipWhitespace();
 
       while (_position < _expression.Length)
       {
@@ -164,6 +273,7 @@ namespace NewtonMethod
         }
         else
           break;
+        SkipWhitespace();
       }
 
       return leftNode;
@@ -172,6 +282,7 @@ namespace NewtonMethod
     private Node ParseTerm()
     {
       Node leftNode = ParseUnary();
+      SkipWhitespace();
 
       while (_position < _expression.Length)
       {
@@ -188,6 +299,7 @@ namespace NewtonMethod
         }
         else
           break;
+        SkipWhitespace();
       }
 
       return leftNode;
@@ -197,24 +309,28 @@ namespace NewtonMethod
     // -x^2 трактуется как -(x^2), а (-x)^2 — как отдельная запись.
     private Node ParseUnary()
     {
-      if (_position < _expression.Length && _expression[_position] == '+')
-      {
-        ++_position;
-        return ParseUnary();
-      }
+      if (++_parseDepth > MaxDepth)
+        throw new FormatException("Формула слишком сложная");
 
-      if (_position < _expression.Length && _expression[_position] == '-')
+      SkipWhitespace();
+      Node node;
+      if (_position < _expression.Length && (_expression[_position] == '+' || _expression[_position] == '-'))
       {
-        ++_position;
-        return new UnaryNode(true, ParseUnary());
+        char sign = _expression[_position++];
+        var operand = ParseUnary();
+        node = sign == '-' ? new UnaryNode(operand) : operand;
       }
+      else
+        node = ParsePower();
 
-      return ParsePower();
+      --_parseDepth;
+      return node;
     }
 
     private Node ParsePower()
     {
       Node baseNode = ParsePrimary();
+      SkipWhitespace();
 
       if (_position < _expression.Length && _expression[_position] == '^')
       {
@@ -315,6 +431,7 @@ namespace NewtonMethod
       string identifierName = _expression.Substring(
           identifierStart, _position - identifierStart);
 
+      SkipWhitespace();
       if (_position < _expression.Length && _expression[_position] == '(')
       {
         ++_position;

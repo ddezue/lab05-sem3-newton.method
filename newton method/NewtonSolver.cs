@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 
 namespace NewtonMethod
@@ -25,164 +25,166 @@ namespace NewtonMethod
   public static class NewtonSolver
   {
     private const int MaxIterations = 100;
-    private const int ScanSteps = 50; // Количество стартовых точек по всему отрезку
+    private const int ScanSteps = 50;
 
     public static NewtonResult Solve(
-        Func<double, double> function,
-        double a, double b, double eps,
-        OptimizationMode mode)
+        Func<double, double> function, double a, double b, double eps, OptimizationMode mode)
+    {
+      return Solve(function, a, b, eps, mode, null);
+    }
+
+    internal static NewtonResult Solve(
+        Func<double, double> function, double a, double b, double eps, OptimizationMode mode,
+        Func<double, double, bool>? isContinuousBetween)
     {
       var result = new NewtonResult { Mode = mode };
 
       if (function == null) { result.Error = "Функция не задана"; return result; }
-      if (a >= b) { result.Error = "Требуется a < b"; return result; }
-      if (eps <= 0) { result.Error = "Точность e должна быть > 0"; return result; }
-
-      double globalBestX = double.NaN;
-      double globalBestY = mode == OptimizationMode.Minimum ? double.MaxValue : double.MinValue;
-      List<NewtonStep> bestSteps = null;
-
-      // 1. Проверяем САМИ ГРАНИЦЫ (глобальный экстремум может быть на краю)
-      CheckBound(function, a, mode, ref globalBestX, ref globalBestY, ref bestSteps);
-      CheckBound(function, b, mode, ref globalBestX, ref globalBestY, ref bestSteps);
-
-      // 2. Запускаем метод Ньютона из 50 точек по всему отрезку
-      for (int i = 1; i < ScanSteps; i++)
+      if (!double.IsFinite(a) || !double.IsFinite(b) || !double.IsFinite(b - a) || a >= b)
       {
-        double startX = a + (b - a) * i / ScanSteps;
-        var steps = FindLocalExtremum(function, startX, eps);
-
-        if (steps != null && steps.Count > 0)
-        {
-          double localX = steps[steps.Count - 1].X;
-          double localY = steps[steps.Count - 1].Y;
-
-          // Если этот локальный экстремум оказался лучше глобального - запоминаем его
-          bool isBetter = (mode == OptimizationMode.Minimum && localY < globalBestY) ||
-                          (mode == OptimizationMode.Maximum && localY > globalBestY);
-
-          if (isBetter)
-          {
-            globalBestX = localX;
-            globalBestY = localY;
-            bestSteps = steps; // Запоминаем маршрут именно этого "победителя"
-          }
-        }
+        result.Error = "Требуется конечный интервал с a < b";
+        return result;
       }
-
-      if (double.IsNaN(globalBestX))
+      if (!double.IsFinite(eps) || eps <= 0) { result.Error = "Точность e должна быть конечной и > 0"; return result; }
+      if (mode != OptimizationMode.Minimum && mode != OptimizationMode.Maximum)
       {
-        result.Error = "Не удалось найти экстремум. Возможно, производная нигде не равна нулю.";
+        result.Error = "Выберите минимум или максимум";
         return result;
       }
 
-      // Если лучший результат оказался на границе, выводим предупреждение
-      if (Math.Abs(globalBestX - a) < eps || Math.Abs(globalBestX - b) < eps)
+      var samples = new NewtonStep[ScanSteps + 1];
+      for (int i = 0; i <= ScanSteps; i++)
+      {
+        double x = i == ScanSteps ? b : a + (b - a) * (i / (double)ScanSteps);
+        if (!TryEvaluate(function, x, out double y))
+        {
+          result.Error = "Функция не определена на всём интервале [a; b]";
+          return result;
+        }
+        if (i > 0 && isContinuousBetween?.Invoke(samples[i - 1].X, x) == false)
+        {
+          result.Error = "Не удалось подтвердить непрерывность функции на [a; b]";
+          return result;
+        }
+
+        samples[i] = new NewtonStep { X = x, Y = y };
+      }
+
+      result.Steps.Add(IsBetter(samples[^1].Y, samples[0].Y, mode) ? samples[^1] : samples[0]);
+
+      for (int i = 1; i < ScanSteps; i++)
+      {
+        var steps = FindLocalExtremum(function, samples[i], a, b, eps);
+        if (steps != null && IsBetter(steps[^1].Y, result.Steps[^1].Y, mode))
+          result.Steps = steps;
+      }
+
+      // Если вблизи вершины производные не дают надёжного шага, уточняем её по значениям функции.
+      for (int i = 0; i <= ScanSteps; i++)
+      {
+        var left = samples[Math.Max(0, i - 1)];
+        var middle = samples[i];
+        var right = samples[Math.Min(ScanSteps, i + 1)];
+        if (IsBetter(left.Y, middle.Y, mode) || IsBetter(right.Y, middle.Y, mode) ||
+            (left.Y == middle.Y && right.Y == middle.Y))
+          continue;
+
+        var best = RefineExtremum(function, left.X, right.X, middle, eps, mode);
+        var current = result.Steps[^1];
+        if (IsBetter(best.Y, current.Y, mode) &&
+            (result.Steps.Count == 1 || Math.Abs(best.X - current.X) > eps))
+          result.Steps = new List<NewtonStep> { best };
+      }
+
+      result.Point = result.Steps[^1].X;
+      result.Value = result.Steps[^1].Y;
+      if (result.Point == a || result.Point == b)
       {
         string kind = mode == OptimizationMode.Minimum ? "минимум" : "максимум";
         result.Warning = $"Глобальный {kind} находится на границе интервала [a; b].";
       }
 
-      result.Point = globalBestX;
-      result.Value = globalBestY;
-      result.Steps = bestSteps; // Отдаем историю шагов в интерфейс
       result.Success = true;
       return result;
     }
 
-    // Выполняет сам метод Ньютона из конкретной точки
-    private static List<NewtonStep> FindLocalExtremum(Func<double, double> f, double startX, double eps)
+    private static List<NewtonStep>? FindLocalExtremum(
+        Func<double, double> function, NewtonStep start, double a, double b, double eps)
     {
-      var steps = new List<NewtonStep>();
-      double x = startX;
-
-      double startY;
-      if (!TryEvaluate(f, x, out startY)) return null;
-
-      steps.Add(new NewtonStep { X = x, Y = startY });
-
+      var steps = new List<NewtonStep> { start };
+      var current = start;
       for (int i = 0; i < MaxIterations; i++)
       {
-        double dfx = Derivative(f, x);
-        double ddfx = SecondDerivative(f, x);
-
-        // Проверки на разрывы и деление на ноль
-        if (double.IsNaN(dfx) || double.IsInfinity(dfx) ||
-            double.IsNaN(ddfx) || double.IsInfinity(ddfx) ||
-            Math.Abs(ddfx) < 1e-10)
-        {
+        double x = current.X;
+        double h = Math.Min(1e-4 * Math.Max(1, Math.Abs(x)), Math.Min(x - a, b - x));
+        double leftX = Math.Max(a, x - h);
+        double rightX = Math.Min(b, x + h);
+        if (leftX >= x || rightX <= x ||
+            !TryEvaluate(function, leftX, out double left) || !TryEvaluate(function, rightX, out double right))
           return null;
-        }
 
-        // Шаг Ньютона
-        double nextX = x - dfx / ddfx;
+        // Отношение f′/f″ из центральных разностей. Масштаб значений сокращается.
+        double scale = Math.Max(Math.Abs(current.Y), Math.Max(Math.Abs(left), Math.Abs(right)));
+        double leftChange = ScaledDifference(left, current.Y, scale);
+        double rightChange = ScaledDifference(right, current.Y, scale);
+        double curvature = leftChange + rightChange;
+        if (curvature == 0 || !double.IsFinite(curvature)) return null;
 
-        if (double.IsNaN(nextX) || double.IsInfinity(nextX)) return null;
+        double nextX = x - h * (rightChange - leftChange) / (2 * curvature);
+        if (!double.IsFinite(nextX) || nextX <= a || nextX >= b ||
+            !TryEvaluate(function, nextX, out double nextY))
+          return null;
 
-        // Записываем шаг, если точка реально сдвинулась
-        if (Math.Abs(nextX - x) > 1e-12)
+        if (nextX != x)
         {
-          double nextY;
-          if (TryEvaluate(f, nextX, out nextY))
-          {
-            steps.Add(new NewtonStep { X = nextX, Y = nextY });
-          }
-          else return null;
+          current = new NewtonStep { X = nextX, Y = nextY };
+          steps.Add(current);
         }
 
-        // Проверка точности (сошлись или нет)
-        if (Math.Abs(nextX - x) < eps)
-        {
-          return steps;
-        }
-
-        x = nextX;
+        if (Math.Abs(nextX - x) <= eps) return steps;
       }
-      return null; // Не сошлось за 100 итераций
+
+      return null;
     }
 
-    // Проверка границ интервала
-    private static void CheckBound(Func<double, double> f, double x, OptimizationMode mode, ref double bestX, ref double bestY, ref List<NewtonStep> bestSteps)
+    private static double ScaledDifference(double value, double center, double scale)
     {
-      double y;
-      if (!TryEvaluate(f, x, out y)) return;
-      if (Math.Abs(y) > 1e5) return; // Отсеиваем полюса
+      double difference = value - center;
+      return double.IsFinite(difference) ? difference / scale : value / scale - center / scale;
+    }
 
-      bool isBetter = (mode == OptimizationMode.Minimum && y < bestY) ||
-                      (mode == OptimizationMode.Maximum && y > bestY);
-
-      if (isBetter || double.IsNaN(bestX))
+    private static NewtonStep RefineExtremum(
+        Func<double, double> function, double a, double b, NewtonStep best, double eps, OptimizationMode mode)
+    {
+      for (int i = 0; i < MaxIterations && b - a > eps; i++)
       {
-        bestX = x;
-        bestY = y;
-        bestSteps = new List<NewtonStep> { new NewtonStep { X = x, Y = y } }; // На границе всего 1 шаг
+        double third = (b - a) / 3;
+        double left = a + third;
+        double right = b - third;
+        if (left <= a || right >= b || left >= right ||
+            !TryEvaluate(function, left, out double leftValue) || !TryEvaluate(function, right, out double rightValue))
+          break;
+
+        if (IsBetter(leftValue, best.Y, mode)) best = new NewtonStep { X = left, Y = leftValue };
+        if (IsBetter(rightValue, best.Y, mode)) best = new NewtonStep { X = right, Y = rightValue };
+
+        if (IsBetter(leftValue, rightValue, mode)) b = right;
+        else if (IsBetter(rightValue, leftValue, mode)) a = left;
+        else { a = left; b = right; }
       }
+
+      return best;
     }
 
-    // 1-я производная (численно)
-    private static double Derivative(Func<double, double> f, double x)
-    {
-      double h = 1e-6 * Math.Max(1.0, Math.Abs(x));
-      double fPlus, fMinus;
-      if (!TryEvaluate(f, x + h, out fPlus) || !TryEvaluate(f, x - h, out fMinus)) return double.NaN;
-      return (fPlus - fMinus) / (2.0 * h);
-    }
+    private static bool IsBetter(double candidate, double current, OptimizationMode mode) =>
+        mode == OptimizationMode.Minimum ? candidate < current : candidate > current;
 
-    // 2-я производная (численно)
-    private static double SecondDerivative(Func<double, double> f, double x)
-    {
-      double h = 1e-4 * Math.Max(1.0, Math.Abs(x));
-      double f0, fPlus, fMinus;
-      if (!TryEvaluate(f, x, out f0) || !TryEvaluate(f, x + h, out fPlus) || !TryEvaluate(f, x - h, out fMinus)) return double.NaN;
-      return (fPlus - 2.0 * f0 + fMinus) / (h * h);
-    }
-
-    private static bool TryEvaluate(Func<double, double> f, double x, out double y)
+    internal static bool TryEvaluate(Func<double, double> function, double x, out double y)
     {
       try
       {
-        y = f(x);
-        return !double.IsNaN(y) && !double.IsInfinity(y);
+        y = function(x);
+        return double.IsFinite(y);
       }
       catch
       {
