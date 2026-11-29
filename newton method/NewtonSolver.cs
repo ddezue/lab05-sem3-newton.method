@@ -9,6 +9,7 @@ namespace NewtonMethod
   {
     public double X;
     public double Y;
+    public double Slope = double.NaN;
   }
 
   public class NewtonResult
@@ -30,27 +31,26 @@ namespace NewtonMethod
     public static NewtonResult Solve(
         Func<double, double> function, double a, double b, double eps, OptimizationMode mode)
     {
-      return Solve(function, a, b, eps, mode, null);
+      if (function?.Target is FunctionParser parser && function == parser.Evaluate) return Solve(parser, a, b, eps, mode);
+      return SolveBySampling(function, a, b, eps, mode);
     }
 
-    internal static NewtonResult Solve(
-        Func<double, double> function, double a, double b, double eps, OptimizationMode mode,
-        Func<double, double, bool>? isContinuousBetween)
+    internal static NewtonResult Solve(FunctionParser parser, double a, double b, double eps, OptimizationMode mode)
+    {
+      string? error = ValidateInputs(a, b, eps, mode);
+      if (error != null) return new NewtonResult { Mode = mode, Error = error };
+      if (a == b) return SolveSinglePoint(parser.Evaluate, a, mode, parser.Slope(a));
+      return new GlobalExtremumSearch(parser, a, b, eps, mode).Find();
+    }
+
+    private static NewtonResult SolveBySampling(
+        Func<double, double>? function, double a, double b, double eps, OptimizationMode mode)
     {
       var result = new NewtonResult { Mode = mode };
 
       if (function == null) { result.Error = "Функция не задана"; return result; }
-      if (!double.IsFinite(a) || !double.IsFinite(b) || !double.IsFinite(b - a) || a >= b)
-      {
-        result.Error = "Требуется конечный интервал с a < b";
-        return result;
-      }
-      if (!double.IsFinite(eps) || eps <= 0) { result.Error = "Точность e должна быть конечной и > 0"; return result; }
-      if (mode != OptimizationMode.Minimum && mode != OptimizationMode.Maximum)
-      {
-        result.Error = "Выберите минимум или максимум";
-        return result;
-      }
+      if (ValidateInputs(a, b, eps, mode) is { } error) { result.Error = error; return result; }
+      if (a == b) return SolveSinglePoint(function, a, mode, double.NaN);
 
       var samples = new NewtonStep[ScanSteps + 1];
       for (int i = 0; i <= ScanSteps; i++)
@@ -61,12 +61,6 @@ namespace NewtonMethod
           result.Error = "Функция не определена на всём интервале [a; b]";
           return result;
         }
-        if (i > 0 && isContinuousBetween?.Invoke(samples[i - 1].X, x) == false)
-        {
-          result.Error = "Не удалось подтвердить непрерывность функции на [a; b]";
-          return result;
-        }
-
         samples[i] = new NewtonStep { X = x, Y = y };
       }
 
@@ -105,6 +99,31 @@ namespace NewtonMethod
       }
 
       result.Success = true;
+      return result;
+    }
+
+    private static string? ValidateInputs(double a, double b, double eps, OptimizationMode mode)
+    {
+      if (!double.IsFinite(a) || !double.IsFinite(b) || a > b)
+        return "Требуется конечный отрезок с a ≤ b";
+      if (!double.IsFinite(b - a)) return "Длина отрезка превышает доступный числовой диапазон.";
+      if (!double.IsFinite(eps) || eps <= 0) return "Точность e должна быть конечной и > 0";
+      if (mode != OptimizationMode.Minimum && mode != OptimizationMode.Maximum) return "Выберите минимум или максимум";
+      return null;
+    }
+
+    private static NewtonResult SolveSinglePoint(Func<double, double> function, double x, OptimizationMode mode, double slope)
+    {
+      var result = new NewtonResult { Mode = mode };
+      if (TryEvaluate(function, x, out double y))
+      {
+        result.Point = x;
+        result.Value = y;
+        result.Steps.Add(new NewtonStep { X = x, Y = y, Slope = slope });
+        result.Success = true;
+        result.Warning = "На отрезке задана одна точка. Её значение является минимумом и максимумом.";
+      }
+      else result.Error = "В единственной точке отрезка значение функции не определено или не представимо.";
       return result;
     }
 

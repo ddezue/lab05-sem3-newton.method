@@ -4,8 +4,29 @@ namespace NewtonMethod
   {
     public bool IsFinite => double.IsFinite(Min) && double.IsFinite(Max);
     public bool ContainsZero => Min <= 0 && Max >= 0;
+    public static ValueRange Entire => new(double.NegativeInfinity, double.PositiveInfinity);
 
     public static ValueRange Between(double a, double b) => new(Math.Min(a, b), Math.Max(a, b));
+
+    public static ValueRange operator +(ValueRange a, ValueRange b) => new(a.Min + b.Min, a.Max + b.Max);
+    public static ValueRange operator -(ValueRange a, ValueRange b) => a + -b;
+    public static ValueRange operator -(ValueRange a) => new(-a.Max, -a.Min);
+    public static ValueRange operator *(ValueRange a, ValueRange b) => a.Apply(b, Multiply);
+
+    private static double Multiply(double a, double b) => a == 0 || b == 0 ? 0 : a * b;
+
+    public ValueRange? Divide(ValueRange divisor)
+    {
+      if (!divisor.ContainsZero && IsFinite && divisor.IsFinite)
+        return Apply(divisor, (a, b) => a / b);
+      if (divisor.Min == 0 && divisor.Max == 0) return null;
+      if (divisor.Min < 0 && divisor.Max > 0)
+        return Min == 0 && Max == 0 ? this : Entire;
+
+      var reciprocal = new ValueRange(divisor.Max == 0 ? double.NegativeInfinity : 1 / divisor.Max,
+                                     divisor.Min == 0 ? double.PositiveInfinity : 1 / divisor.Min);
+      return this * reciprocal;
+    }
 
     public ValueRange Apply(Func<double, double> operation) => Between(operation(Min), operation(Max));
 
@@ -38,21 +59,53 @@ namespace NewtonMethod
                             ContainsPhase(peakPhase, Math.Tau) ? 1 : edges.Max);
     }
 
-    public ValueRange? Power(ValueRange exponent)
+    public ValueRange? Power(ValueRange exponent, bool partial = false)
     {
       if (exponent.Min == exponent.Max)
       {
         double power = exponent.Min;
         if (power == 0) return new ValueRange(1, 1);
-        if (power < 0 && ContainsZero) return null;
-        if (Min < 0 && Math.Truncate(power) != power) return null;
+        bool integer = Math.Truncate(power) == power;
+        if (Min < 0 && !integer)
+          return partial && Max >= 0 ? new ValueRange(0, Max).Power(exponent, true) : null;
+        if (power < 0 && ContainsZero)
+        {
+          if (!partial || Min == Max) return null;
+          if (Min < 0 && power % 2 != 0)
+            return new ValueRange(double.NegativeInfinity, Max > 0 ? double.PositiveInfinity : Math.Pow(Min, power));
+          return new ValueRange(Math.Pow(Math.Max(-Min, Max), power), double.PositiveInfinity);
+        }
 
         var edges = Apply(value => Math.Pow(value, power));
         return ContainsZero ? new ValueRange(Math.Min(0, edges.Min), edges.Max) : edges;
       }
 
-      if (Min < 0 || (Min == 0 && exponent.Min <= 0)) return null;
+      if (partial && Min == 0 && Max == 0)
+      {
+        if (exponent.Max < 0) return null;
+        if (exponent.Max == 0) return new ValueRange(1, 1);
+        return new ValueRange(0, exponent.Min <= 0 ? 1 : 0);
+      }
+      if (Min < 0) return partial && Max < 0 ? IntegerPowers(exponent) : partial ? Entire : null;
+      if (Min == 0 && (exponent.Min < 0 || !partial && exponent.Min == 0)) return partial ? Entire : null;
       return Apply(exponent, Math.Pow);
+    }
+
+    private ValueRange? IntegerPowers(ValueRange exponent)
+    {
+      double first = Math.Ceiling(exponent.Min);
+      double last = Math.Floor(exponent.Max);
+      if (last < first) return null;
+      if (!double.IsFinite(last - first) || last - first > 64) return Entire;
+
+      ValueRange range = new(double.PositiveInfinity, double.NegativeInfinity);
+      for (int i = 0; i <= last - first; i++)
+      {
+        double power = first + i;
+        ValueRange values = Apply(value => Math.Pow(value, power));
+        range = new ValueRange(Math.Min(range.Min, values.Min), Math.Max(range.Max, values.Max));
+      }
+      return range;
     }
   }
 }

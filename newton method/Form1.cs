@@ -372,30 +372,26 @@ namespace NewtonMethod
       if (!TryParseDouble(_textBoxB.Text, out _rightBound)) { _textBoxB.BackColor = Color.MistyRose; ShowError("некорректное b"); return; }
       if (!TryParseDouble(_textBoxE.Text, out _precision)) { _textBoxE.BackColor = Color.MistyRose; ShowError("некорректное e"); return; }
 
-      if (_leftBound >= _rightBound) { ShowError("должно выполняться a < b"); return; }
+      if (_leftBound > _rightBound) { ShowError("должно выполняться a ≤ b"); return; }
       if (_precision <= 0) { _textBoxE.BackColor = Color.MistyRose; ShowError("e должно быть > 0"); return; }
 
       double span = _rightBound - _leftBound;
-      double margin = span * 0.1;
-      double xMin = _leftBound - margin;
-      double xMax = _rightBound + margin;
-      if (!double.IsFinite(xMax - xMin) || !double.IsFinite(1e6 / (xMax - xMin)))
-      {
-        ShowError("интервал слишком широкий или слишком узкий для построения графика");
-        return;
-      }
+      double margin = span == 0 ? Math.Max(1, Math.Abs(_leftBound) * 0.1) : span * 0.1;
+      double xMin = Math.Max(-double.MaxValue, _leftBound - margin);
+      double xMax = Math.Min(double.MaxValue, _rightBound + margin);
+      if (!double.IsFinite(xMax - xMin)) (xMin, xMax) = (_leftBound, _rightBound);
 
       FunctionParser parser;
       try { parser = new FunctionParser(_textBoxFormula.Text); }
       catch (FormatException ex) { _textBoxFormula.BackColor = Color.MistyRose; ShowError("ошибка в формуле: " + ex.Message); return; }
       catch (ArgumentException ex) { _textBoxFormula.BackColor = Color.MistyRose; ShowError("ошибка в формуле: " + ex.Message); return; }
 
-      _solverResult = NewtonSolver.Solve(parser.Evaluate, _leftBound, _rightBound, _precision, CurrentMode,
-                                         parser.IsContinuousBetween);
-      _currentStepIndex = 0;
+      _solverResult = NewtonSolver.Solve(parser, _leftBound, _rightBound, _precision, CurrentMode);
+      _currentStepIndex = Math.Max(0, _solverResult.Steps.Count - 1);
       UpdateNavigationButtons();
+      if (double.IsFinite(xMax - xMin) && double.IsFinite(1e6 / (xMax - xMin))) DrawFunction(parser, xMin, xMax);
+      else ClearPlot();
       ShowResult();
-      DrawFunction(parser, xMin, xMax);
     }
 
     private void ChangeStep(int delta)
@@ -440,49 +436,48 @@ namespace NewtonMethod
     private void ShowResult()
     {
       if (_solverResult == null) return;
+      string name = _solverResult.Mode == OptimizationMode.Minimum ? "минимум" : "максимум";
+      string plotWarning = _hasPlot ? "" : "\nДиапазон оси X не позволяет построить график.";
       if (!_solverResult.Success)
       {
-        ShowErrorMessage(_solverResult.Error);
+        ShowErrorMessage($"Глобальный {name} не найден", _solverResult.Error + plotWarning);
         return;
       }
 
-      _labelResult.Text = "Успешно найдено";
+      bool final = _currentStepIndex == _solverResult.Steps.Count - 1;
+      _labelResult.Text = final ? $"Глобальный {name} найден" : "Шаг метода Ньютона";
       _labelResult.ForeColor = Color.FromArgb(0, 120, 215);
 
       _labelRootName.Text = "Точка (x)";
       _labelFunctionName.Text = "f(x)";
       _valuePrecision.Text = _precision.ToString("G", CultureInfo.InvariantCulture);
 
-      if (_solverResult.Steps.Count > 0)
-      {
-        var step = _solverResult.Steps[_currentStepIndex];
-        _valueRoot.Text = FormatByPrecision(step.X, _precision);
-        _valueFunction.Text = FormatByPrecision(step.Y, _precision);
-        _valueStep.Text = $"{_currentStepIndex + 1} из {_solverResult.Steps.Count}";
-      }
-      else
-      {
-        _valueRoot.Text = FormatByPrecision(_solverResult.Point, _precision);
-        _valueFunction.Text = FormatByPrecision(_solverResult.Value, _precision);
-        _valueStep.Text = "0 из 0";
-      }
+      var step = _solverResult.Steps[_currentStepIndex];
+      _valueRoot.Text = step.X.ToString("G", CultureInfo.InvariantCulture);
+      _valueFunction.Text = step.Y.ToString("G", CultureInfo.InvariantCulture);
+      _valueStep.Text = $"{_currentStepIndex + 1} из {_solverResult.Steps.Count}";
 
-      _labelWarning.Text = string.IsNullOrEmpty(_solverResult.Warning) ? "" : "⚠ " + _solverResult.Warning;
+      double slope = step.Slope;
+      string tangent = double.IsFinite(slope)
+          ? $"Угол наклона касательной {(Math.Atan(slope) * 180 / Math.PI):0.##}°"
+          : "В этой точке наклон касательной не определён.";
+      string warning = final && !string.IsNullOrEmpty(_solverResult.Warning) ? "⚠ " + _solverResult.Warning + "\n" : "";
+      _labelWarning.Text = warning + tangent + plotWarning;
       _resultTable.Visible = true;
     }
 
     private void ShowError(string msg)
     {
-      ShowErrorMessage(msg);
+      ShowErrorMessage("Ошибка: " + msg);
       ResetCalculation();
     }
 
-    private void ShowErrorMessage(string msg)
+    private void ShowErrorMessage(string message, string reason = "")
     {
-      _labelResult.Text = "Ошибка: " + msg;
+      _labelResult.Text = message;
       _labelResult.ForeColor = Color.FromArgb(220, 50, 50);
       _resultTable.Visible = false;
-      _labelWarning.Text = "";
+      _labelWarning.Text = reason;
     }
 
     private void ClearResult()
@@ -500,6 +495,11 @@ namespace NewtonMethod
       _solverResult = null;
       _currentStepIndex = 0;
       UpdateNavigationButtons();
+      ClearPlot();
+    }
+
+    private void ClearPlot()
+    {
       _hasPlot = false;
       _stepPlottables.Clear();
       _formsPlot.Plot.Clear();
@@ -523,21 +523,6 @@ namespace NewtonMethod
       ClearResult();
     }
 
-    private static string FormatByPrecision(double val, double eps)
-    {
-      if (eps < 1e-15 || Math.Abs(val) >= 1e16)
-        return val.ToString("G", CultureInfo.InvariantCulture);
-
-      int dec = 0;
-      double tmp = Math.Abs(eps);
-      while (tmp < 1.0 && dec < 15) { tmp *= 10.0; dec++; }
-      if (dec < 1) dec = 1;
-      string s = val.ToString("F" + dec, CultureInfo.InvariantCulture);
-      if (s.Contains(".")) s = s.TrimEnd('0').TrimEnd('.');
-      if (s == "-0") s = "0";
-      return s;
-    }
-
     private static bool TryParseDouble(string text, out double value)
     {
       text = (text ?? "").Trim().Replace(',', '.');
@@ -552,12 +537,24 @@ namespace NewtonMethod
     {
       _formsPlot.Plot.Clear();
       _stepPlottables.Clear();
+      _hasPlot = true;
 
       const int samples = 600;
       var xs = new SortedSet<double> { xMin, _leftBound, _rightBound, xMax };
       if (xMin < 0 && xMax > 0) xs.Add(0);
       for (int i = 1; i < samples - 1; i++)
         xs.Add(xMin + (xMax - xMin) * (i / (double)(samples - 1)));
+      foreach (double point in parser.DomainPoints(_leftBound, _rightBound)) xs.Add(point);
+      if (_solverResult is { Success: true } result)
+      {
+        xs.Add(result.Point);
+        double gap = (xMax - xMin) / samples;
+        for (int i = 0; i < 20; i++, gap *= 0.5)
+        {
+          xs.Add(Math.Max(xMin, result.Point - gap));
+          xs.Add(Math.Min(xMax, result.Point + gap));
+        }
+      }
 
       var segment = new List<ScottPlot.Coordinates>();
       var ys = new List<double>();
@@ -578,7 +575,10 @@ namespace NewtonMethod
       DrawSegment(segment);
 
       var l1 = _formsPlot.Plot.Add.VerticalLine(_leftBound); l1.Color = ScottPlot.Color.FromSDColor(Color.Orange).WithAlpha(0.5); l1.LinePattern = ScottPlot.LinePattern.Dashed;
-      var l2 = _formsPlot.Plot.Add.VerticalLine(_rightBound); l2.Color = ScottPlot.Color.FromSDColor(Color.Orange).WithAlpha(0.5); l2.LinePattern = ScottPlot.LinePattern.Dashed;
+      if (_rightBound != _leftBound)
+      {
+        var l2 = _formsPlot.Plot.Add.VerticalLine(_rightBound); l2.Color = ScottPlot.Color.FromSDColor(Color.Orange).WithAlpha(0.5); l2.LinePattern = ScottPlot.LinePattern.Dashed;
+      }
       UpdatePlotSteps();
 
       string modeStr = CurrentMode == OptimizationMode.Minimum ? "поиск min" : "поиск max";
@@ -586,7 +586,6 @@ namespace NewtonMethod
       _formsPlot.Plot.Axes.SetLimitsX(xMin, xMax);
 
       SetBaseYLimits(ys);
-      _hasPlot = true;
       UpdateYZoom();
     }
 
@@ -606,7 +605,8 @@ namespace NewtonMethod
         _formsPlot.Plot.Remove(plottable);
       _stepPlottables.Clear();
 
-      if (_solverResult == null || !_solverResult.Success || _solverResult.Steps.Count == 0) return;
+      if (!_hasPlot || _solverResult == null || !_solverResult.Success || _solverResult.Steps.Count == 0) return;
+      DrawTangent(_solverResult.Steps[_currentStepIndex]);
       for (int i = 0; i <= _currentStepIndex; i++)
       {
         var step = _solverResult.Steps[i];
@@ -624,6 +624,23 @@ namespace NewtonMethod
           _stepPlottables.Add(line);
         }
       }
+    }
+
+    private void DrawTangent(NewtonStep step)
+    {
+      if (!double.IsFinite(step.Slope)) return;
+
+      double radius = (_rightBound - _leftBound) * 0.08;
+      double left = Math.Max(_leftBound, step.X - radius);
+      double right = Math.Min(_rightBound, step.X + radius);
+      double yLeft = Math.FusedMultiplyAdd(step.Slope, left - step.X, step.Y);
+      double yRight = Math.FusedMultiplyAdd(step.Slope, right - step.X, step.Y);
+      if (left == right || !double.IsFinite(yLeft) || !double.IsFinite(yRight)) return;
+
+      var tangent = _formsPlot.Plot.Add.Line(left, yLeft, right, yRight);
+      tangent.Color = ScottPlot.Color.FromSDColor(Color.DarkOrange);
+      tangent.LinePattern = ScottPlot.LinePattern.Dashed;
+      _stepPlottables.Add(tangent);
     }
 
     private void SetBaseYLimits(List<double> ys)
